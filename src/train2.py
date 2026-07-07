@@ -1,0 +1,384 @@
+import tqdm
+import random
+
+import numpy as np
+import pandas as pd
+import torch
+
+
+def train(
+    yearmons,
+    backtest_start,
+    backtest_end,
+    date2ind,
+    yearmon2indices,
+    data,
+    torch_data,
+    torch_target_data,
+    missing_mask,
+    target_weight,
+    model_cls,
+    optimizer_cls,
+    loss_fn,
+    device: torch.device,
+    window_size = 0,
+    num_repeat = 100,
+    num_epoch = 100,
+    lr = 1e-2,
+    stop_count = 10,
+    trading_cost = 0.004,
+    lagging = 2):
+
+    '''
+    model_cls = <class 'src.model2.lstm'>
+    optimizer_cls = <class 'torch.optim.adam.Adam'>
+    loss_fn = <function loss_fn at 0x000001BD23DD0E00>
+    device = device(type='cpu')
+    window_size = 32
+    num_repeat = 100
+    num_epoch = 50
+    lr = 0.0001
+    stop_count = 10
+    trading_cost = 0.004
+    lagging = 2
+    '''
+
+    input_size = torch_data.shape[1] # 11200
+    num_item = len(data['log_tr'].columns) # 2240
+    num_features = input_size // num_item # 5
+    
+    first_date = data.index.min()
+    last_date = data.index.max()
+    
+    all_backtest = pd.DataFrame(index=data[backtest_start:backtest_end].index)
+    all_weights = []
+    all_logits = []
+    
+    for rep in range(num_repeat):
+        random.seed(rep)
+        np.random.seed(rep)
+        torch.manual_seed(rep)
+    
+        model = model_cls(
+            input_size=input_size,
+            num_output=num_item,
+            hidden_size=256,      # ↓ shrink these if OOM persists
+            num_layers=1,
+            bidirectional=False,
+            proj_size=0           # set to 128 only if your torch supports it, else 0
+        ).to(device)
+        '''
+        lstm(
+            (rnn): LSTM(11200, 256, batch_first=True)
+            (head): Linear(in_features=256, out_features=2240, bias=True)
+        )
+        '''
+    
+        optimizer = optimizer_cls(model.parameters(), lr = lr)
+        '''
+        Adam (
+        Parameter Group 0
+            amsgrad: False
+            betas: (0.9, 0.999)
+            capturable: False
+            decoupled_weight_decay: False
+            differentiable: False
+            eps: 1e-08
+            foreach: None
+            fused: None
+            lr: 0.0001
+            maximize: False
+            weight_decay: 0
+        )
+        '''
+    
+        backtest = pd.DataFrame(0, index=data[backtest_start:backtest_end].index, columns=['backtest'])
+        '''
+                    backtest
+        2011-01-03         0
+        ...
+        2011-04-29         0
+        '''
+
+        weights = pd.DataFrame(0, index=yearmons, columns=data['log_tr'].columns).loc[backtest_start:backtest_end]
+        logits = pd.DataFrame(0, index=yearmons, columns=data['log_tr'].columns).loc[backtest_start:backtest_end]
+        '''
+        tradingitemid  000012.SZ ... ZV.MI
+        2011-01                0 ...     0
+        ..
+        2011-04                0 ...     0
+        '''
+
+        train_historical_missing_mask = missing_mask[yearmons[1]].clone() # 2010-02
+        valid_historical_missing_mask = missing_mask[yearmons[2]].clone()
+        test_historical_missing_mask = missing_mask[yearmons[3]].clone()
+    
+        for ind in (pbar := tqdm.tqdm(range(4, len(yearmons)))):
+            train_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-3]].index]] # up to 2010-02, up to 2010-03, ...
+            valid_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-2]].index]] # up to 2010-03
+            test_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-1]].index]] # up to 2010-04
+            # use daily returns up to the previous month to predict next month's weights
+
+            if target_weight[yearmons[ind-2]].isnan().any() or target_weight[yearmons[ind-1]].isnan().any():
+                continue
+    
+            train_sortino = 0.0
+            valid_sortino = 0.0
+            best_valid_loss = torch.inf
+            count = 0
+            for epoch in range(num_epoch):
+                model.train()
+                
+                yearmon = yearmons[ind-2] # 2010-03
+                optimizer.zero_grad(set_to_none=True)
+                train_historical_missing_mask = train_historical_missing_mask & missing_mask[yearmon]
+                x = train_data[-window_size:].clone() # last 32 days' data up to 2010-02
+                x[:, train_historical_missing_mask.repeat(num_features)] = 0
+                output = model(x) # same shape as x, (32, num_item)
+                output = output[-1]
+                train_loss = loss_fn(
+                    output,
+                    target_weight[yearmon], # (num_item,) target weights for 2010-03
+                    missing_mask[yearmon])
+                train_loss.backward() # 240.6172, ave 7.5818
+                optimizer.step()
+        
+                model.eval()
+                with torch.no_grad():
+                    yearmon = yearmons[ind-1] # 2010-04
+                    valid_historical_missing_mask = valid_historical_missing_mask & missing_mask[yearmon]
+                    x = valid_data[-window_size:].clone()
+                    x[:, valid_historical_missing_mask.repeat(num_features)] = 0
+                    output = model(x)
+                    output = output[-1] # take the last day's output (why?)
+                    valid_loss = loss_fn(
+                        output,
+                        target_weight[yearmon],
+                        missing_mask[yearmon]) # 7.8300
+        
+                    if best_valid_loss > valid_loss:
+                        best_valid_loss = valid_loss
+                        best_state_dict = model.state_dict()
+                        count = 0
+                    else:
+                        count += 1
+
+                    if count == stop_count:
+                        break
+        
+            model.load_state_dict(best_state_dict)
+            model.eval()
+    
+            with torch.no_grad():
+                yearmon = yearmons[ind] # 2010-05
+                test_historical_missing_mask = test_historical_missing_mask & missing_mask[yearmon]
+                x = test_data[-window_size:].clone()
+                x[:, test_historical_missing_mask.repeat(num_features)] = 0
+                output = model(x)
+    
+                predict_start, predict_end = yearmon2indices[yearmon]
+    
+                if yearmon < backtest_start:
+                    output = output[-1]
+                    test_loss = loss_fn(
+                        output,
+                        target_weight[yearmon],
+                        missing_mask[yearmon]) # 7.7336
+                    pbar.set_description(f"Test loss: {test_loss:.6f}")
+
+                else:
+                    output = output[-1]
+                    logits.loc[yearmon] = output.cpu().numpy() # 4*N, index from 2011-01 to 2021-04
+                    mask = missing_mask[yearmon]
+                    cur_returns = torch.where(
+                        mask.expand(predict_end - predict_start + 1, -1),
+                        0,
+                        torch_target_data[predict_start + lagging:predict_end + 1 + lagging]).exp() 
+                    # T*N, 1 + daily returns, why lag 2?
+    
+                    weight = torch.where(
+                        missing_mask[yearmon],
+                        -torch.inf,
+                        output).softmax(dim=-1) # tensor([0.0000, 0.0000, 0.0000,  ..., 0.0009, 0.0008, 0.0010])
+                    weights.loc[yearmon] = weight.cpu().numpy() 
+    
+                    if yearmon == backtest_start:
+                        cur_returns[0] -= torch.where(
+                            missing_mask[yearmon],
+                            0,
+                            weight * trading_cost) # reduce first day's return by trading cost
+                    else:
+                        cur_returns[0] -= torch.where(
+                            missing_mask[yearmon],
+                            0,
+                            (weight - prev_weight).abs() * trading_cost)
+    
+                    backtest_path = weight.reshape(1, -1).expand(predict_end - predict_start + 1, -1) * cur_returns # weight * (1 + return)
+                    backtest_path = backtest_path.sum(-1).log() # log(1 + portfolio return), every day in the month
+                    backtest.loc[yearmon, 'backtest'] = backtest_path.cpu().numpy()
+    
+                    prev_weight = weight * cur_returns.prod(0) # weights * (1 + cumulative returns over the month)
+                    prev_weight /= prev_weight.sum(-1) # this is because previous weight is proportional to actual weight after returns
+    
+                    test_return = backtest.loc[:yearmon].apply(np.exp).prod().iloc[0] # 0.011467
+                    test_sharpe = (backtest.loc[:yearmon].mean() * np.sqrt(252) / backtest.loc[:yearmon].std()).iloc[0] # 4.6124
+                    pbar.set_description(f"Test Return: {test_return:.6f}, Test Sharpe: {test_sharpe:.6f}")
+    
+        backtest = backtest.shift(lagging).fillna(0) # shift backtest by lagging days
+        
+        all_backtest = pd.concat((all_backtest, backtest), axis=1)
+        all_weights.append(weights)
+        all_logits.append(logits)
+
+    return all_backtest, all_weights, all_logits # (85, 100), (100, 4, 2240), (100, 4, 2240), 85 test days, 4 test months, 100 repeats, 2240 items
+
+def train_rolling_universe(
+    yearmons,
+    backtest_start,
+    backtest_end,
+    date2ind,
+    yearmon2indices,
+    data,
+    torch_data,
+    torch_target_data,
+    member_data,
+    target_weight,
+    model_cls,
+    optimizer_cls,
+    loss_fn,
+    device: torch.device,
+    window_size = 0,
+    num_repeat = 100,
+    num_epoch = 100,
+    lr = 1e-2,
+    stop_count = 10,
+    trading_cost = 0.004,
+    lagging = 2):
+
+    input_size = torch_data.shape[1]
+    num_item = len(data['log_tr'].columns)
+    num_features = input_size // num_item
+    
+    first_date = data.index.min()
+    last_date = data.index.max()
+    
+    all_backtest = pd.DataFrame(index=data[backtest_start:backtest_end].index)
+    all_weights = []
+    all_logits = []
+    
+    for rep in range(num_repeat):
+        random.seed(rep)
+        np.random.seed(rep)
+        torch.manual_seed(rep)
+    
+        model = model_cls(input_size = input_size, num_output = num_item).to(device)
+    
+        optimizer = optimizer_cls(model.parameters(), lr = lr)
+    
+        backtest = pd.DataFrame(0, index=data[backtest_start:backtest_end].index, columns=['backtest'])
+        weights = pd.DataFrame(0, index=yearmons, columns=data['log_tr'].columns).loc[backtest_start:backtest_end]
+        logits = pd.DataFrame(0, index=yearmons, columns=data['log_tr'].columns).loc[backtest_start:backtest_end]
+    
+        for ind in (pbar := tqdm.tqdm(range(4, len(yearmons)))):
+            train_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-3]].index]]
+            valid_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-2]].index]]
+            test_data = torch_data[[date2ind[x] for x in data.loc[:yearmons[ind-1]].index]]
+    
+            train_sortino = 0.0
+            valid_sortino = 0.0
+            best_valid_loss = torch.inf
+            count = 0
+            for epoch in range(num_epoch):
+                model.train()
+                
+                yearmon = yearmons[ind-2]
+                optimizer.zero_grad(set_to_none=True)
+                output = model(train_data[-window_size:])
+                train_loss = loss_fn(
+                    output,
+                    target_weight[yearmon],
+                    missing_mask[yearmon])
+                train_loss.backward()
+                optimizer.step()
+        
+                model.eval()
+                with torch.no_grad():
+                    yearmon = yearmons[ind-1]
+                    output = model(valid_data[-window_size:])
+                    output = output[-1]
+                    valid_loss = loss_fn(
+                        output,
+                        target_weight[yearmon],
+                        missing_mask[yearmon])
+        
+                    if best_valid_loss > valid_loss:
+                        best_valid_loss = valid_loss
+                        best_state_dict = model.state_dict()
+                        count = 0
+                    else:
+                        count += 1
+
+                    if count == stop_count:
+                        break
+        
+            model.load_state_dict(best_state_dict)
+            model.eval()
+    
+            with torch.no_grad():
+                yearmon = yearmons[ind]
+                output = model(test_data[-window_size:])
+    
+                predict_start, predict_end = yearmon2indices[yearmon]
+    
+                if yearmon < backtest_start:
+                    output = output[-1]
+                    test_loss = loss_fn(
+                        output,
+                        target_weight[yearmon],
+                        missing_mask[yearmon])
+                    pbar.set_description(f"Test loss: {test_loss:.6f}")
+
+                else:
+                    output = output[-1]
+                    logits.loc[yearmon] = output.cpu().numpy()
+                    mask = missing_mask[yearmon]
+                    cur_returns = torch.where(
+                        mask.expand(predict_end - predict_start + 1, -1),
+                        0,
+                        torch_target_data[predict_start + lagging:predict_end + 1 + lagging]).exp()
+    
+                    weight = torch.where(
+                        missing_mask[yearmon],
+                        -torch.inf,
+                        output).softmax(dim=-1)
+                    weights.loc[yearmon] = weight.cpu().numpy()
+    
+                    if yearmon == backtest_start:
+                        cur_returns[0] -= torch.where(
+                            missing_mask[yearmon],
+                            0,
+                            weight * trading_cost)
+                    else:
+                        cur_returns[0] -= torch.where(
+                            missing_mask[yearmon],
+                            0,
+                            (weight - prev_weight).abs() * trading_cost)
+    
+                    backtest_path = weight.reshape(1, -1).expand(predict_end - predict_start + 1, -1) * cur_returns
+                    backtest_path = backtest_path.sum(-1).log()
+                    backtest.loc[yearmon, 'backtest'] = backtest_path.cpu().numpy()
+    
+                    prev_weight = weight * cur_returns.prod(0)
+                    prev_weight /= prev_weight.sum(-1)
+    
+                    test_return = backtest.loc[:yearmon].apply(np.exp).prod().iloc[0]
+                    test_sharpe = (backtest.loc[:yearmon].mean() * np.sqrt(252) / backtest.loc[:yearmon].std()).iloc[0]
+                    pbar.set_description(f"Test Return: {test_return:.6f}, Test Sharpe: {test_sharpe:.6f}")
+    
+        backtest = backtest.shift(lagging).fillna(0)
+        
+        all_backtest = pd.concat((all_backtest, backtest), axis=1)
+        all_weights.append(weights)
+        all_logits.append(logits)
+
+    return all_backtest, all_weights, all_logits

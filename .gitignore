@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+venv/
+.env
+
+# 数据集 & 模型（你刚才 500MB 多半来自这里）
+data/
+datasets/
+*.pth
+*.ckpt
+*.bin
+*.h5
+*.pt
+*.onnx
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 日志
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 数据
+*.csv
+
+# 模型权重
+*.pkl
